@@ -44,6 +44,11 @@ class IndexProductRequest extends FormRequest
             'min_price' => ['nullable', 'numeric', 'min:0'],
             'max_price' => ['nullable', 'numeric', 'min:0', 'gte:min_price'],
             'sort' => ['nullable', 'in:name_asc,price_asc,price_desc,sku_asc,newest'],
+            'stock' => ['nullable', 'in:with,without'],
+            'supplier_id' => ['nullable', 'integer', 'exists:suppliers,id'],
+            'inventory_type' => ['nullable', 'in:'.implode(',', \App\Models\Product::INVENTORY_TYPES)],
+            'vehicle' => ['nullable', 'in:with,without'],
+            'sortDirection' => ['nullable', 'in:asc,desc'],
         ];
     }
 
