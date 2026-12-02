@@ -23,6 +23,7 @@ use App\Services\ProductService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Facades\DB;
 
 class ProductController extends Controller
 {
@@ -228,11 +229,33 @@ class ProductController extends Controller
             }
         }
 
-        if ($request->boolean('has_stock') || $request->boolean('in_stock')) {
-            $query->whereHas('variants.inventory', function ($q) use ($warehouseId) {
-                $q->where('quantity_available', '>', 0)
-                    ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId));
-            });
+        // Existencia (2026-12-02): "with" = artículos con inventario, "without" = sin inventario.
+        // Con las dos casillas marcadas, el frontend no envía nada (se ven todos).
+        $hasStock = function ($q) use ($warehouseId): void {
+            $q->where('quantity_available', '>', 0)
+                ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId));
+        };
+        $stockFilter = $request->get('stock');
+        if ($stockFilter === 'with' || $request->boolean('has_stock') || $request->boolean('in_stock')) {
+            $query->whereHas('variants.inventory', $hasStock);
+        } elseif ($stockFilter === 'without') {
+            $query->whereDoesntHave('variants.inventory', $hasStock);
+        }
+
+        // Proveedor predeterminado: alguna marca del producto tiene a ese proveedor por defecto (el más barato).
+        if ($request->filled('supplier_id')) {
+            $supplierId = (int) $request->get('supplier_id');
+            $query->whereHas('productSuppliers', fn ($q) => $q->where('supplier_id', $supplierId)->where('is_preferred', true));
+        }
+
+        if ($request->filled('inventory_type')) {
+            $query->where('inventory_type', $request->get('inventory_type'));
+        }
+
+        if ($request->get('vehicle') === 'with') {
+            $query->whereHas('vehicleCompatibility');
+        } elseif ($request->get('vehicle') === 'without') {
+            $query->whereDoesntHave('vehicleCompatibility');
         }
 
         if ($request->filled('min_price') || $request->filled('max_price')) {
@@ -271,16 +294,26 @@ class ProductController extends Controller
         if ($sortField === 'sku') {
             $sortField = 'sku_base';
         }
-        if (! in_array($sortField, $allowedSortFields)) {
-            $sortField = 'created_at';
-        }
-        if (! in_array(strtolower($sortDirection), ['asc', 'desc'])) {
+        if (! in_array(strtolower((string) $sortDirection), ['asc', 'desc'])) {
             $sortDirection = 'desc';
         }
+        $sortDirection = strtolower((string) $sortDirection);
         if ($exactCodeMatch) {
             $query->orderByRaw('CASE WHEN products.id = ? THEN 0 ELSE 1 END', [$exactCodeMatch->product_id]);
         }
-        $query->orderBy($sortField, $sortDirection);
+
+        // Orden por columna de la tabla (2026-12-02). Los productos sin valor van siempre al final.
+        $columnSort = $this->columnSortSubquery((string) $sortField, $warehouseId);
+        if ($columnSort !== null) {
+            $query->addSelect(['column_sort_value' => $columnSort]);
+            $query->orderByRaw('column_sort_value '.($sortDirection === 'asc' ? 'asc' : 'desc').' nulls last');
+        } else {
+            if (! in_array($sortField, $allowedSortFields)) {
+                $sortField = 'created_at';
+            }
+            $query->orderBy($sortField, $sortDirection);
+        }
+        $query->orderBy('products.id', $sortDirection);
 
         $products = $query->paginate($perPage);
 
@@ -928,5 +961,35 @@ class ProductController extends Controller
             });
 
         return response()->json(['data' => $compatibility]);
+    }
+
+    /**
+     * Valor por el que se ordena una columna calculada de la tabla de Productos: categoría principal,
+     * carro principal, existencia (en el almacén actual) o precio. Null si el campo no es de estos.
+     */
+    private function columnSortSubquery(string $field, mixed $warehouseId): ?\Illuminate\Database\Query\Builder
+    {
+        return match ($field) {
+            'category' => DB::table('categories')
+                ->select('categories.name')
+                ->whereColumn('categories.id', 'products.category_id')
+                ->limit(1),
+            'vehicle' => DB::table('product_vehicle_compatibility as pvc')
+                ->leftJoin('vehicle_models as vm', 'vm.id', '=', 'pvc.model_id')
+                ->leftJoin('vehicle_makes as mk', 'mk.id', '=', DB::raw('COALESCE(pvc.make_id, vm.make_id)'))
+                ->selectRaw("LOWER(COALESCE(pvc.raw_vehicle_text, TRIM(COALESCE(mk.name, '') || ' ' || COALESCE(vm.name, ''))))")
+                ->whereColumn('pvc.product_id', 'products.id')
+                ->orderByDesc('pvc.is_default')
+                ->orderBy('pvc.id')
+                ->limit(1),
+            'stock' => DB::table('product_inventory')
+                ->selectRaw('COALESCE(SUM(quantity_available), 0)')
+                ->whereColumn('product_inventory.product_id', 'products.id')
+                ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId)),
+            'price' => DB::table('product_pricing')
+                ->selectRaw('MIN(base_price)')
+                ->whereColumn('product_pricing.product_id', 'products.id'),
+            default => null,
+        };
     }
 }
