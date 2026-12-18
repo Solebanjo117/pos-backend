@@ -102,7 +102,7 @@ class VehicleModelController extends Controller
             'make_id' => 'required|exists:vehicle_makes,id',
             'name' => 'required|string|max:100',
             'year_from' => 'required|integer|min:1900|max:'.(date('Y') + 2),
-            'year_to' => 'required|integer|min:1900|max:'.(date('Y') + 2).'|gte:year_from',
+            'year_to' => 'nullable|integer|min:1900|max:'.(date('Y') + 2).'|gte:year_from',
             'generation' => 'nullable|string|max:20',
             'chassis_id' => 'nullable|integer|exists:vehicle_chassis,id',
         ]);
@@ -150,7 +150,7 @@ class VehicleModelController extends Controller
             'make_id' => 'sometimes|required|exists:vehicle_makes,id',
             'name' => 'sometimes|required|string|max:100',
             'year_from' => 'sometimes|required|integer|min:1900|max:'.(date('Y') + 2),
-            'year_to' => 'sometimes|required|integer|min:1900|max:'.(date('Y') + 2).'|gte:year_from',
+            'year_to' => 'sometimes|nullable|integer|min:1900|max:'.(date('Y') + 2).'|gte:year_from',
             'generation' => 'nullable|string|max:20',
             'chassis_id' => 'nullable|integer|exists:vehicle_chassis,id',
         ]);

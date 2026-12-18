@@ -153,6 +153,27 @@ it('propagates updated model years to owned chassis', function () {
     expect($chassis->year_to)->toBe('2018');
 });
 
+it('accepts null year_to to represent ongoing production', function () {
+    $make = VehicleMake::create(['name' => 'Ongoing Make']);
+
+    $response = $this->postJson('/api/v1/vehicle-models', [
+        'make_id' => $make->id,
+        'name' => 'Ongoing Model',
+        'year_from' => 2020,
+        'year_to' => null,
+    ]);
+
+    $response->assertCreated();
+    $modelId = $response->json('data.id');
+    $model = VehicleModel::find($modelId);
+    expect($model->year_to)->toBeNull();
+
+    $this->putJson("/api/v1/vehicle-models/{$modelId}", [
+        'year_to' => null,
+    ])->assertOk();
+    expect($model->fresh()->year_to)->toBeNull();
+});
+
 it('includes chassis relation in model API responses', function () {
     $make = VehicleMake::create(['name' => 'Nissan']);
 
