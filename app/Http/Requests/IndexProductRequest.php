@@ -31,6 +31,14 @@ class IndexProductRequest extends FormRequest
                 ]);
             }
         }
+
+        // Normalizar vehicle_id a array para que la validación siempre vea una lista.
+        $vehicleId = $this->input('vehicle_id');
+        if ($vehicleId !== null && ! is_array($vehicleId)) {
+            $this->merge([
+                'vehicle_id' => [$vehicleId],
+            ]);
+        }
     }
 
     /**
@@ -48,6 +56,8 @@ class IndexProductRequest extends FormRequest
             'supplier_id' => ['nullable', 'integer', 'exists:suppliers,id'],
             'inventory_type' => ['nullable', 'in:'.implode(',', \App\Models\Product::INVENTORY_TYPES)],
             'vehicle' => ['nullable', 'in:with,without'],
+            'vehicle_id' => ['nullable', 'array'],
+            'vehicle_id.*' => ['integer', 'exists:product_vehicle_compatibility,id'],
             'sortDirection' => ['nullable', 'in:asc,desc'],
         ];
     }

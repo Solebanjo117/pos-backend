@@ -12,6 +12,8 @@ use App\Http\Requests\StoreProductRequest;
 use App\Http\Requests\UpdateProductRequest;
 use App\Http\Resources\ProductDetailResource;
 use App\Http\Resources\ProductResource;
+use App\Models\Brand;
+use App\Models\Category;
 use App\Models\Product;
 use App\Models\ProductPricing;
 use App\Models\ProductVariant;
@@ -40,59 +42,16 @@ class ProductController extends Controller
     {
         $perPage = min($request->get('per_page', 20), 50);
 
-        // Archive filter: 'true' = only trashed, 'all' = withTrashed, default = active only
-        $archived = $request->get('archived', 'false');
-        if ($archived === 'true') {
-            $query = Product::onlyTrashed()->with(['pricing', 'productLine', 'category', 'extraCategories', 'attributes', 'engine', 'media']);
-        } elseif ($archived === 'all') {
-            $query = Product::withTrashed()->with(['pricing', 'productLine', 'category', 'extraCategories', 'attributes', 'engine', 'media']);
-        } else {
-            $query = Product::query()->with(['pricing', 'productLine', 'category', 'extraCategories', 'attributes', 'engine', 'media']);
-        }
+        $query = $this->buildFilteredQuery($request);
+        $filterOptions = $this->buildFilterOptions($request);
 
-        // Filters
-        if ($request->has('status')) {
-            $query->where('status', $request->get('status'));
-        }
-
-        if ($request->has('brand_id')) {
-            $brandIds = $request->get('brand_id');
-            // Support both single value and array
-            if (is_array($brandIds)) {
-                $query->whereHas('variants', function ($q) use ($brandIds) {
-                    $q->whereIn('brand_id', $brandIds);
-                });
-            } else {
-                $query->whereHas('variants', function ($q) use ($brandIds) {
-                    $q->where('brand_id', $brandIds);
-                });
-            }
-        }
-
-        if ($request->has('category_id')) {
-            $categoryIds = $request->get('category_id');
-            // Support both single value and array
-            if (is_array($categoryIds)) {
-                $query->where(function ($categoryQuery) use ($categoryIds) {
-                    $categoryQuery->whereIn('category_id', $categoryIds)
-                        ->orWhereHas('extraCategories', function ($extraQuery) use ($categoryIds) {
-                            $extraQuery->whereIn('categories.id', $categoryIds);
-                        });
-                });
-            } else {
-                $query->where(function ($categoryQuery) use ($categoryIds) {
-                    $categoryQuery->where('category_id', $categoryIds)
-                        ->orWhereHas('extraCategories', function ($extraQuery) use ($categoryIds) {
-                            $extraQuery->where('categories.id', $categoryIds);
-                        });
-                });
-            }
-        }
+        // Eager load product-level relationships used by the resource.
+        $query->with(['pricing', 'productLine', 'category', 'extraCategories', 'attributes', 'engine', 'media']);
 
         // Eager load ALL variant relationships together to avoid overwriting
         $warehouseId = $request->get('warehouse_id') ?? $request->user()?->current_warehouse_id;
 
-        // For archived products, variants are also soft-deleted — must withTrashed
+        $archived = $request->get('archived', 'false');
         $query->with([
             'defaultVariant.brand',
             'variants' => function ($q) use ($archived) {
@@ -122,19 +81,6 @@ class ProductController extends Controller
             'vehicleCompatibility.chassis.model.make',
         ]);
 
-        // ProductLine Filter
-        if ($request->has('product_line_id')) {
-            $query->where('product_line_id', $request->get('product_line_id'));
-        }
-
-        // Explicit VIN Filter
-        if ($request->has('vin')) {
-            $vinValue = $request->get('vin');
-            $query->whereHas('vins', function ($q) use ($vinValue) {
-                $q->where('vin', 'ilike', "%{$vinValue}%");
-            });
-        }
-
         $searchTerm = $request->filled('search')
             ? $request->get('search')
             : ($request->filled('sku') ? $request->get('sku') : null);
@@ -145,131 +91,9 @@ class ProductController extends Controller
                 ->filter(fn ($token) => $token !== '');
         }
 
-        if (! empty($searchTerm)) {
-            $query->search($searchTerm);
-        }
-
         $exactCodeMatch = ! empty($searchTerm)
             ? $this->productCodeService->findActive((string) $searchTerm)
             : null;
-
-        // Attribute Filter (format: "Value" or "Name:Value")
-        if ($request->has('attribute_value')) {
-            $attrValue = $request->get('attribute_value');
-            if (str_contains($attrValue, ':')) {
-                [$name, $value] = explode(':', $attrValue, 2);
-                $query->whereHas('attributes', function ($q) use ($name, $value) {
-                    $q->whereNull('variant_id')
-                        ->where('name', $name)
-                        ->where('value', $value);
-                });
-            } else {
-                $query->whereHas('attributes', function ($q) use ($attrValue) {
-                    $q->whereNull('variant_id')
-                        ->where('value', $attrValue);
-                });
-            }
-        }
-
-        // Vehicle Context Filter
-        $engineId = $request->has('vehicle_engine_id') ? (int) $request->get('vehicle_engine_id') : null;
-        $chassisId = $request->has('vehicle_chassis_id') ? (int) $request->get('vehicle_chassis_id') : null;
-        $vehicleModelId = $request->filled('vehicle_model_id') ? (int) $request->get('vehicle_model_id') : null;
-
-        // Coincidencia por motor: un vehículo exacto (modelo + motor) solo cuenta si el modelo también coincide.
-        $matchesEngine = function ($q) use ($engineId, $vehicleModelId): void {
-            $q->where('engine_id', $engineId);
-            if ($vehicleModelId) {
-                $q->where(function ($scope) use ($vehicleModelId): void {
-                    $scope->whereNull('scope_type')
-                        ->orWhere('scope_type', '!=', 'vehicle')
-                        ->orWhere('model_id', $vehicleModelId);
-                });
-            }
-        };
-
-        if ($engineId || $chassisId) {
-            // Mark exact fit by context (engine and/or chassis).
-            if ($engineId) {
-                $query->withExists(['vehicleCompatibility as is_exact_fit_engine' => $matchesEngine]);
-            }
-
-            if ($chassisId) {
-                $query->withExists(['compatibleChassis as is_exact_fit_chassis' => function ($q) use ($chassisId) {
-                    $q->where('vehicle_chassis.id', $chassisId);
-                }]);
-            }
-
-            // Mark if product has ANY explicit fitment constraints (engine and/or chassis).
-            $query->withExists('vehicleCompatibility as has_any_compatibility');
-
-            // Strict filter (default true): exact fit OR universal.
-            $strictFitment = $request->boolean('strict_fitment', true);
-            if ($strictFitment) {
-                $query->where(function ($q) use ($engineId, $chassisId, $matchesEngine) {
-                    if ($engineId) {
-                        $q->whereHas('vehicleCompatibility', $matchesEngine);
-                    }
-
-                    if ($chassisId) {
-                        if ($engineId) {
-                            $q->orWhereHas('compatibleChassis', function ($sub) use ($chassisId) {
-                                $sub->where('vehicle_chassis.id', $chassisId);
-                            });
-                        } else {
-                            $q->whereHas('compatibleChassis', function ($sub) use ($chassisId) {
-                                $sub->where('vehicle_chassis.id', $chassisId);
-                            });
-                        }
-                    }
-
-                    // Universal product: no explicit compatibility records.
-                    $q->orWhereDoesntHave('vehicleCompatibility');
-                });
-            }
-        }
-
-        // Existencia (2026-12-02): "with" = artículos con inventario, "without" = sin inventario.
-        // Con las dos casillas marcadas, el frontend no envía nada (se ven todos).
-        $hasStock = function ($q) use ($warehouseId): void {
-            $q->where('quantity_available', '>', 0)
-                ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId));
-        };
-        $stockFilter = $request->get('stock');
-        if ($stockFilter === 'with' || $request->boolean('has_stock') || $request->boolean('in_stock')) {
-            $query->whereHas('variants.inventory', $hasStock);
-        } elseif ($stockFilter === 'without') {
-            $query->whereDoesntHave('variants.inventory', $hasStock);
-        }
-
-        // Proveedor predeterminado: alguna marca del producto tiene a ese proveedor por defecto (el más barato).
-        if ($request->filled('supplier_id')) {
-            $supplierId = (int) $request->get('supplier_id');
-            $query->whereHas('productSuppliers', fn ($q) => $q->where('supplier_id', $supplierId)->where('is_preferred', true));
-        }
-
-        if ($request->filled('inventory_type')) {
-            $query->where('inventory_type', $request->get('inventory_type'));
-        }
-
-        if ($request->get('vehicle') === 'with') {
-            $query->whereHas('vehicleCompatibility');
-        } elseif ($request->get('vehicle') === 'without') {
-            $query->whereDoesntHave('vehicleCompatibility');
-        }
-
-        if ($request->filled('min_price') || $request->filled('max_price')) {
-            $query->where(function ($query) use ($request): void {
-                $applyPriceRange = function ($pricingQuery) use ($request): void {
-                    $pricingQuery
-                        ->when($request->filled('min_price'), fn ($query) => $query->where('base_price', '>=', $request->float('min_price')))
-                        ->when($request->filled('max_price'), fn ($query) => $query->where('base_price', '<=', $request->float('max_price')));
-                };
-
-                $query->whereHas('pricing', $applyPriceRange)
-                    ->orWhereHas('variants.pricing', $applyPriceRange);
-            });
-        }
 
         // Dynamic sorting
         $allowedSortFields = ['name', 'sku_base', 'status', 'created_at', 'updated_at'];
@@ -382,7 +206,9 @@ class ProductController extends Controller
             app(InventoryFifoService::class)->currentFifoPricingMany($fifoItems),
         );
 
-        return ProductResource::collection($products);
+        return ProductResource::collection($products)->additional([
+            'filter_options' => $filterOptions,
+        ]);
     }
 
     /**
@@ -961,6 +787,299 @@ class ProductController extends Controller
             });
 
         return response()->json(['data' => $compatibility]);
+    }
+
+    /**
+     * Construye un query de productos aplicando todos los filtros de la petición,
+     * excepto los indicados en $excludeFilters. Se reutiliza en index() y en
+     * buildFilterOptions() para mantener los criterios alineados.
+     */
+    private function buildFilteredQuery(IndexProductRequest $request, array $excludeFilters = []): \Illuminate\Database\Eloquent\Builder
+    {
+        $archived = $request->get('archived', 'false');
+        if ($archived === 'true') {
+            $query = Product::onlyTrashed();
+        } elseif ($archived === 'all') {
+            $query = Product::withTrashed();
+        } else {
+            $query = Product::query();
+        }
+
+        $warehouseId = $request->get('warehouse_id') ?? $request->user()?->current_warehouse_id;
+
+        if (! in_array('status', $excludeFilters, true) && $request->has('status')) {
+            $query->where('status', $request->get('status'));
+        }
+
+        if (! in_array('brand_id', $excludeFilters, true) && $request->has('brand_id')) {
+            $brandIds = $request->get('brand_id');
+            if (is_array($brandIds)) {
+                $query->whereHas('variants', function ($q) use ($brandIds) {
+                    $q->whereIn('brand_id', $brandIds);
+                });
+            } else {
+                $query->whereHas('variants', function ($q) use ($brandIds) {
+                    $q->where('brand_id', $brandIds);
+                });
+            }
+        }
+
+        if (! in_array('category_id', $excludeFilters, true) && $request->has('category_id')) {
+            $categoryIds = $request->get('category_id');
+            if (is_array($categoryIds)) {
+                $query->where(function ($categoryQuery) use ($categoryIds) {
+                    $categoryQuery->whereIn('category_id', $categoryIds)
+                        ->orWhereHas('extraCategories', function ($extraQuery) use ($categoryIds) {
+                            $extraQuery->whereIn('categories.id', $categoryIds);
+                        });
+                });
+            } else {
+                $query->where(function ($categoryQuery) use ($categoryIds) {
+                    $categoryQuery->where('category_id', $categoryIds)
+                        ->orWhereHas('extraCategories', function ($extraQuery) use ($categoryIds) {
+                            $extraQuery->where('categories.id', $categoryIds);
+                        });
+                });
+            }
+        }
+
+        $rawVehicleIds = $request->get('vehicle_id');
+        if (! in_array('vehicle_id', $excludeFilters, true) && $rawVehicleIds !== null) {
+            $selectedIds = is_array($rawVehicleIds) ? $rawVehicleIds : [$rawVehicleIds];
+            $selectedIds = collect($selectedIds)
+                ->map(fn ($id) => is_numeric($id) ? (int) $id : null)
+                ->filter(fn (?int $id) => $id !== null && $id > 0)
+                ->values()
+                ->all();
+            $matchingIds = $this->matchingVehicleCompatibilityIds($selectedIds);
+            if ($matchingIds->isNotEmpty()) {
+                $query->whereHas('vehicleCompatibility', function ($q) use ($matchingIds) {
+                    $q->whereIn('product_vehicle_compatibility.id', $matchingIds);
+                });
+            }
+        }
+
+        if (! in_array('product_line_id', $excludeFilters, true) && $request->has('product_line_id')) {
+            $query->where('product_line_id', $request->get('product_line_id'));
+        }
+
+        if (! in_array('vin', $excludeFilters, true) && $request->has('vin')) {
+            $vinValue = $request->get('vin');
+            $query->whereHas('vins', function ($q) use ($vinValue) {
+                $q->where('vin', 'ilike', "%{$vinValue}%");
+            });
+        }
+
+        $searchTerm = $request->filled('search')
+            ? $request->get('search')
+            : ($request->filled('sku') ? $request->get('sku') : null);
+
+        if (! in_array('search', $excludeFilters, true) && ! empty($searchTerm)) {
+            $query->search($searchTerm);
+        }
+
+        if (! in_array('attribute_value', $excludeFilters, true) && $request->has('attribute_value')) {
+            $attrValue = $request->get('attribute_value');
+            if (str_contains($attrValue, ':')) {
+                [$name, $value] = explode(':', $attrValue, 2);
+                $query->whereHas('attributes', function ($q) use ($name, $value) {
+                    $q->whereNull('variant_id')
+                        ->where('name', $name)
+                        ->where('value', $value);
+                });
+            } else {
+                $query->whereHas('attributes', function ($q) use ($attrValue) {
+                    $q->whereNull('variant_id')
+                        ->where('value', $attrValue);
+                });
+            }
+        }
+
+        $engineId = $request->has('vehicle_engine_id') ? (int) $request->get('vehicle_engine_id') : null;
+        $chassisId = $request->has('vehicle_chassis_id') ? (int) $request->get('vehicle_chassis_id') : null;
+        $vehicleModelId = $request->filled('vehicle_model_id') ? (int) $request->get('vehicle_model_id') : null;
+
+        $matchesEngine = function ($q) use ($engineId, $vehicleModelId): void {
+            $q->where('engine_id', $engineId);
+            if ($vehicleModelId) {
+                $q->where(function ($scope) use ($vehicleModelId): void {
+                    $scope->whereNull('scope_type')
+                        ->orWhere('scope_type', '!=', 'vehicle')
+                        ->orWhere('model_id', $vehicleModelId);
+                });
+            }
+        };
+
+        if (! in_array('vehicle_context', $excludeFilters, true) && ($engineId || $chassisId)) {
+            $strictFitment = $request->boolean('strict_fitment', true);
+            if ($strictFitment) {
+                $query->where(function ($q) use ($engineId, $chassisId, $matchesEngine) {
+                    if ($engineId) {
+                        $q->whereHas('vehicleCompatibility', $matchesEngine);
+                    }
+
+                    if ($chassisId) {
+                        if ($engineId) {
+                            $q->orWhereHas('compatibleChassis', function ($sub) use ($chassisId) {
+                                $sub->where('vehicle_chassis.id', $chassisId);
+                            });
+                        } else {
+                            $q->whereHas('compatibleChassis', function ($sub) use ($chassisId) {
+                                $sub->where('vehicle_chassis.id', $chassisId);
+                            });
+                        }
+                    }
+
+                    $q->orWhereDoesntHave('vehicleCompatibility');
+                });
+            }
+        }
+
+        $hasStock = function ($q) use ($warehouseId): void {
+            $q->where('quantity_available', '>', 0)
+                ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId));
+        };
+        $stockFilter = $request->get('stock');
+        if (! in_array('stock', $excludeFilters, true) && ($stockFilter === 'with' || $request->boolean('has_stock') || $request->boolean('in_stock'))) {
+            $query->whereHas('variants.inventory', $hasStock);
+        } elseif (! in_array('stock', $excludeFilters, true) && $stockFilter === 'without') {
+            $query->whereDoesntHave('variants.inventory', $hasStock);
+        }
+
+        if (! in_array('supplier_id', $excludeFilters, true) && $request->filled('supplier_id')) {
+            $supplierId = (int) $request->get('supplier_id');
+            $query->whereHas('productSuppliers', fn ($q) => $q->where('supplier_id', $supplierId)->where('is_preferred', true));
+        }
+
+        if (! in_array('inventory_type', $excludeFilters, true) && $request->filled('inventory_type')) {
+            $query->where('inventory_type', $request->get('inventory_type'));
+        }
+
+        if (! in_array('vehicle', $excludeFilters, true) && $request->get('vehicle') === 'with') {
+            $query->whereHas('vehicleCompatibility');
+        } elseif (! in_array('vehicle', $excludeFilters, true) && $request->get('vehicle') === 'without') {
+            $query->whereDoesntHave('vehicleCompatibility');
+        }
+
+        if ((! in_array('min_price', $excludeFilters, true) || ! in_array('max_price', $excludeFilters, true)) && ($request->filled('min_price') || $request->filled('max_price'))) {
+            $query->where(function ($query) use ($request): void {
+                $applyPriceRange = function ($pricingQuery) use ($request): void {
+                    $pricingQuery
+                        ->when($request->filled('min_price'), fn ($query) => $query->where('base_price', '>=', $request->float('min_price')))
+                        ->when($request->filled('max_price'), fn ($query) => $query->where('base_price', '<=', $request->float('max_price')));
+                };
+
+                $query->whereHas('pricing', $applyPriceRange)
+                    ->orWhereHas('variants.pricing', $applyPriceRange);
+            });
+        }
+
+        return $query;
+    }
+
+    /**
+     * Devuelve las opciones de filtros disponibles según los resultados filtrados.
+     * Cada dimensión se calcula excluyendo el filtro correspondiente para que el
+     * usuario pueda seguir refinando sin quedarse sin opciones.
+     */
+    private function buildFilterOptions(IndexProductRequest $request): array
+    {
+        $archived = $request->get('archived', 'false');
+
+        $categoryQuery = $this->buildFilteredQuery($request, ['category_id']);
+        $categoryProductIds = $categoryQuery->clone()->pluck('products.id');
+        $categoryIds = collect(Product::query()->whereIn('id', $categoryProductIds)->pluck('category_id'))
+            ->merge(
+                DB::table('product_extra_categories')
+                    ->whereIn('product_id', $categoryProductIds)
+                    ->pluck('category_id')
+            )
+            ->filter()
+            ->unique()
+            ->values();
+
+        $brandQuery = $this->buildFilteredQuery($request, ['brand_id']);
+        $brandProductIds = $brandQuery->clone()->pluck('products.id');
+        $brandIds = ProductVariant::query()
+            ->when($archived !== 'false', fn ($q) => $q->withTrashed())
+            ->whereIn('product_id', $brandProductIds)
+            ->distinct()
+            ->pluck('brand_id')
+            ->filter()
+            ->unique()
+            ->values();
+
+        $vehicleQuery = $this->buildFilteredQuery($request, ['vehicle_id']);
+        $vehicleProductIds = $vehicleQuery->clone()->pluck('products.id');
+        $vehicles = ProductVehicleCompatibility::query()
+            ->with(['make', 'model.make', 'engine.model.make', 'chassis.model.make'])
+            ->whereIn('product_id', $vehicleProductIds)
+            ->get()
+            ->groupBy(fn (ProductVehicleCompatibility $comp) => $comp->carLabel())
+            ->filter(fn ($group, $label) => $label !== null && $label !== '')
+            ->map(fn ($group, $label) => [
+                'id' => (int) $group->min('id'),
+                'label' => $label,
+                'detail' => $group->first()?->engine?->full_description
+                    ?: ($group->first()?->chassis?->code ?: null),
+            ])
+            ->sortBy('label')
+            ->values();
+
+        return [
+            'categories' => Category::whereIn('id', $categoryIds)->orderBy('name')->get(['id', 'name']),
+            'brands' => Brand::whereIn('id', $brandIds)->orderBy('name')->get(['id', 'name']),
+            'vehicles' => $vehicles,
+            'price_range' => null,
+        ];
+    }
+
+    /**
+     * Dado uno o varios ids de compatibilidad seleccionados, devuelve todos los ids
+     * de registros que representan el mismo carro (misma etiqueta visible).
+     */
+    private function matchingVehicleCompatibilityIds(array $selectedIds): \Illuminate\Support\Collection
+    {
+        if ($selectedIds === []) {
+            return collect();
+        }
+
+        $selected = ProductVehicleCompatibility::query()
+            ->with(['make', 'model.make', 'engine.model.make', 'chassis.model.make'])
+            ->whereIn('id', $selectedIds)
+            ->get();
+
+        return ProductVehicleCompatibility::query()
+            ->where(function ($query) use ($selected) {
+                foreach ($selected as $comp) {
+                    $label = $comp->carLabel();
+                    if ($label === null) {
+                        continue;
+                    }
+
+                    $query->orWhere(function ($sub) use ($comp, $label) {
+                        if ($comp->scope_type === 'raw') {
+                            $sub->where('scope_type', 'raw')
+                                ->whereRaw('LOWER(TRIM(raw_vehicle_text)) = ?', [mb_strtolower($label)]);
+
+                            return;
+                        }
+
+                        $modelId = $comp->model_id
+                            ?? $comp->engine?->model_id
+                            ?? $comp->chassis?->model_id;
+
+                        if ($modelId) {
+                            $sub->where(function ($s) use ($modelId) {
+                                $s->where('model_id', $modelId)
+                                    ->orWhereHas('engine', fn ($e) => $e->where('model_id', $modelId))
+                                    ->orWhereHas('chassis.model', fn ($c) => $c->where('vehicle_models.id', $modelId));
+                            });
+                        }
+                    });
+                }
+            })
+            ->pluck('id');
     }
 
     /**

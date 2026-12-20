@@ -125,4 +125,35 @@ class ProductVehicleCompatibility extends Model
     {
         return $this->belongsTo(VehicleChassis::class, 'chassis_id');
     }
+
+    /**
+     * Devuelve la etiqueta visible del carro para listados y filtros.
+     * Null para registros universales o sin datos identificables.
+     */
+    public function carLabel(): ?string
+    {
+        if ($this->scope_type === 'universal') {
+            return null;
+        }
+
+        if ($this->scope_type === 'raw') {
+            $text = trim((string) $this->raw_vehicle_text);
+
+            return $text === '' ? null : $text;
+        }
+
+        $model = $this->model
+            ?? $this->engine?->model
+            ?? $this->chassis?->model;
+        $make = $this->make ?? $model?->make;
+        $years = implode('-', array_filter([$model?->year_from, $model?->year_to]));
+        $label = trim(implode(' ', array_filter([
+            $make?->name,
+            $model?->name,
+            $model?->generation,
+            $years,
+        ])));
+
+        return $label === '' ? null : $label;
+    }
 }
